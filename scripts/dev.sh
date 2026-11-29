@@ -6,6 +6,8 @@
 #   scripts/dev.sh install [--yes] [--setting <名字>=<值>]… [<引用>]
 #                                             预览后安装插件：默认装工作区里的，给了 git 引用（tag、分支、提交）就装那个版本；
 #                                             --setting 填插件设置（清单 x-wonton.settings 的 Schema），可以给多次
+#                                             清单引用本仓库 images/<名字>/ 构建的镜像时，装之前先拉发布过的（拉到了就用
+#                                             发布的），拉不到就本地构建成清单里的名字和标签：CI 和首版 PR 不用等发布
 #   scripts/dev.sh reinstall [--yes] [--setting <名字>=<值>]…
 #                                             卸载（保留数据）再装上工作区里的：改了插件包以后用；装着时的设置值带过去
 #   scripts/dev.sh upgrade [--yes] [--setting <名字>=<值>]… [<引用>]
@@ -171,6 +173,48 @@ check_core_image() {
     die "核心镜像 $1 太旧，不支持开发环境（没有 wonton-core plugin pack 和 WONTON_INSTANCE）：换新版本"
 }
 
+# 本仓库 images/<名字>/ 构建的镜像：发布过就直接用发布的（发布过的优先），没发布就按清单里的标签本地构建，
+# CI 和首版发布前的 PR 不用等发布。只在 kind: system 或仓库里有 images/ 的插件上做。
+build_local_images() { # <插件包目录>
+  local dir="$1" ref repo name err reason
+  [[ "$(plugin_kind "$dir")" == system || -n "$(built_image_refs "$dir")" ]] || return 0
+  while read -r ref; do
+    [[ -n "$ref" ]] || continue
+    err="$(mktemp)"
+    reason=""
+    # 网络抖一下不算没发布：网络类失败再拉一次。denied、manifest unknown 是没发布，直接构建。
+    for _ in 1 2; do
+      docker pull -q "$ref" >/dev/null 2>"$err" && { reason=""; break; }
+      reason="$(tail -n 1 "$err")"
+      [[ "$reason" =~ (dial [a-z]+|i/o timeout|TLS|no such host|connection reset) ]] || break
+    done
+    if [[ -z "$reason" ]]; then
+      info "用已发布的镜像 $ref"
+      rm -f "$err"
+      continue
+    fi
+    repo="${ref%%@*}"
+    name="${repo%:*}"; name="${name##*/}"
+    if [[ "$reason" =~ (dial [a-z]+|i/o timeout|TLS|no such host|connection reset) ]]; then
+      info "拉 $ref 没成功（网络问题，可能与发布的不一致）：$reason"
+    else
+      info "镜像 $ref 还没发布（$reason），本地构建"
+    fi
+    # 基础镜像先用宿主拉一遍：BuildKit 自己要 token 时不一定走宿主的代理，拉过的它直接用本地的层。
+    while read -r base; do
+      [[ -z "$base" || "$base" == scratch ]] || docker pull -q "$base" >/dev/null 2>&1 || true
+    done < <(grep -E '^[[:space:]]*FROM[[:space:]]' "$dir/images/$name/Dockerfile" |
+      awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }')
+    # 钉 docker 自带的 builder：客户端选中了哪个 buildx builder 不影响这里，宿主没装它时也不至于失败。
+    docker build -q -t "$repo" --builder default "$dir/images/$name" >/dev/null 2>"$err" ||
+      { cat "$err" >&2; rm -f "$err"; die "构建 $repo 失败（images/$name）"; }
+    if [[ "$ref" == *@sha256:* ]]; then
+      info "compose 里按摘要固定：起容器时还会去拉 $ref，本地标签只在没固定摘要时救得了；改了 images/ 要升 version"
+    fi
+    rm -f "$err"
+  done < <(built_image_refs "$dir")
+}
+
 compose() {
   local files=(-f "$state/compose.yaml")
   [[ -z "$core_subnet" ]] ||
@@ -321,9 +365,12 @@ PY
 # 用法：settings_for <预览 JSON> [--base <文件>] [--old <说明>] [名字=值…]
 settings_for() {
   local preview="$1" value
+  local -a args=()
   shift
+  # 空数组在旧 bash 里会展开成一个空参数，跳过它（否则会被当成没有 = 的设置名）。
+  for value in "$@"; do [[ -z "$value" ]] || args+=("$value"); done
   printf '%s' "$preview" >"$tmp/preview.json"
-  value="$(python3 "$root/scripts/plugin_settings.py" header "$tmp/preview.json" "$@")" || exit 1
+  value="$(python3 "$root/scripts/plugin_settings.py" header "$tmp/preview.json" "${args[@]}")" || exit 1
   setting_header=()
   [[ -z "$value" ]] || setting_header=(-H "Wonton-Plugin-Settings: $value")
 }
@@ -344,6 +391,7 @@ install_args() {
   setting_pairs=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      '') shift ;;
       --yes) yes=1; shift ;;
       --setting) [[ $# -ge 2 && "$2" == ?*=* ]] || usage; setting_pairs+=("$2"); shift 2 ;;
       -*) usage ;;
@@ -367,6 +415,9 @@ install_plugin() {
     dir="$tmp/src"
   fi
   in_core "$dir" plugin pack /plugin >"$tmp/package.tar" || die "打包失败，原因见上面"
+  # 构建放在预览前：预览里的权限和设备要用到镜像里的东西，先备好镜像再问；预览被拒时构建的镜像留着，
+  # 下次安装还在（同名同标签），不算白做。
+  build_local_images "$dir"
   preview="$(api POST /_wonton/api/plugins/preview -H 'Content-Type: application/x-tar' --data-binary @"$tmp/package.tar")" ||
     die "预览失败：$(error_text "$preview")"
   grants="$(show_preview "$preview")" || exit 1
@@ -410,6 +461,7 @@ reinstall() {
   local -a passed=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      '') shift ;;
       --yes) passed+=(--yes); shift ;;
       --setting) [[ $# -ge 2 && "$2" == ?*=* ]] || usage; passed+=(--setting "$2"); shift 2 ;;
       *) usage ;;
@@ -448,6 +500,7 @@ upgrade() {
     dir="$tmp/src"
   fi
   in_core "$dir" plugin pack /plugin >"$tmp/package.tar" || die "打包失败，原因见上面"
+  build_local_images "$dir"
   preview="$(api POST "/_wonton/api/plugins/$id/upgrade/preview" -H 'Content-Type: application/x-tar' --data-binary @"$tmp/package.tar")" ||
     die "预览失败：$(error_text "$preview")"
   grants="$(show_preview "$preview")" || exit 1

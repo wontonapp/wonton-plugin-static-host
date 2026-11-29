@@ -2,7 +2,7 @@ services:
   # static_web：Caddy 官方镜像，配置只有 Caddyfile。核心把 <核心数据目录>/hosted/static_web/ 只读挂到
   # provides.static_web.mount，不写在这里。
   static:
-    image: caddy:2.11.9-alpine@sha256:0bbb055bda6793c999bde78b1b5ce3e89f829fb031af2cf50056ea1246559fee
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     # Caddy 只读文件、不写自己的 /data 和 /config（admin、自动 HTTPS 都关了），不需要 root。
     user: "${PUID}:${PGID}"
     configs:
@@ -20,10 +20,10 @@ services:
   # 核心把 <核心数据目录>/hosted/web_storage/ 读写挂到 provides.web_storage.mount。
   storage:
     image: ghcr.io/wontonapp/wonton-web-storage:0.1.0
-    # 写进挂载目录的文件属主是 PUID:PGID，和核心建的插件子目录一致。
+    # 写进插件子目录的文件属主是 PUID:PGID，和核心建的插件子目录一致；挂载点本身是核心的 root（0755）。
     user: "${PUID}:${PGID}"
     healthcheck:
-      # /healthz 查挂载点是可写的目录，不只是进程活着。
+      # /healthz 查挂载点在、读得进，不只是进程活着。
       test: ["CMD", "/usr/local/bin/wonton-web-storage", "-healthcheck"]
       interval: 30s
       timeout: 5s

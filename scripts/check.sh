@@ -4,7 +4,9 @@
 #
 #   scripts/check.sh              不合格时退出码 1；只有提醒时照常通过
 #   scripts/check.sh --official   按官方索引的要求：镜像按摘要固定、长期运行的服务有健康检查、写了标签、许可证、作者和声明
-# 一个仓库放多家插件时，WONTON_PLUGIN 指定插件目录（如 WONTON_PLUGIN=agents/<名>）。
+# 清单是 kind: system 的插件是官方系统组件，自动按 --official 检查。官方要求里的镜像摘要要等发布流程推完镜像、写回
+# compose 才有，PR 上还没有：本仓库 images/<名字>/ 构建的镜像先只提醒，发布时 publish.sh --official 照常卡。
+# 一个仓库放多家插件时，WONTON_PLUGIN 指定插件目录（如 WONTON_PLUGIN=<名>）。
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "$0")/lib.sh"
@@ -18,6 +20,11 @@ need_core_command check
 need_plugin
 # 套件自己的命令（logs、diag）的用例：用假 docker，不碰真的 Docker。
 "$root/scripts/dev_test.sh"
+
+# 本仓库构建的镜像仓库（不带标签和摘要）：清单里的写法去掉 :标签 和 @摘要。
+built_image_repos() {
+  built_image_refs "$plugin" | sed 's/@sha256:.*$//; s/:[^:/]*$//'
+}
 
 # 核心只在清单 spec 太新时报错，并顺带说出支持到哪一版；插件 spec 旧于核心时静默通过，模板照抄旧 spec 也不吭声。
 # 拿一个必报太新的最小清单去问核心支持到哪版（问不到就不提醒），比清单的 spec 旧就提醒一句。
@@ -47,12 +54,51 @@ PY
   echo "提醒：清单是 spec $plugin_spec，核心镜像 $(core_image) 支持到 $core_max；新插件建议写现行版本（字段见 https://github.com/wontonapp/wonton-docs/blob/main/plugin-spec.md）。" >&2
 }
 
+check_args=("$@")
+kind="$(plugin_kind "$plugin")"
+built=""
+if [[ "$kind" == system ]]; then
+  check_args+=(--official)
+  built="$(built_image_repos)"
+fi
 output="$(mktemp)"
-trap 'rm -f "$output"' EXIT
+cleaned="$(mktemp)"
+trap 'rm -f "$output" "$cleaned"' EXIT
 set +e
-in_core "$plugin" plugin check /plugin "$@" >"$output" 2>&1
+in_core "$plugin" plugin check /plugin "${check_args[@]}" >"$output" 2>&1
 status=$?
 set -e
+if ((status != 0)) && [[ -n "$built" ]]; then
+  python3 - "$output" "$cleaned" "$built" <<'PY'
+import re, sys
+source, target, built = sys.argv[1], sys.argv[2], set(sys.argv[3].splitlines())
+lines = open(source, encoding="utf-8").read().splitlines()
+reminders = []
+try:
+    header = lines.index("不合格：")
+except ValueError:
+    header = None
+if header is None:
+    kept = lines
+else:
+    kept_after = []
+    for line in lines[header + 1:]:
+        match = re.match(r"\s*- service \S+ image (\S+) isn't pinned by digest", line)
+        image = re.sub(r"@sha256:.*$", "", match[1]) if match else ""
+        if image and re.sub(r":[^/]*$", "", image) in built:
+            reminders.append(line.strip().removeprefix("- "))
+        else:
+            kept_after.append(line)
+    problems = [line for line in kept_after if line.startswith("  - ")]
+    kept = lines[:header] + (["不合格："] if problems else []) + kept_after
+for line in reminders:
+    print(f"提醒：{line}（发布时按摘要固定，publish.sh 会卡）", file=sys.stderr)
+open(target, "w", encoding="utf-8").write("\n".join(kept) + ("\n" if kept else ""))
+PY
+  # 都只是本仓库构建的镜像没固定摘要时，不再算不合格。
+  grep -qx '不合格：' "$cleaned" || status=0
+  output="$cleaned"
+fi
 cat "$output"
 # 清单的 spec 比测试用的核心新：错在核心太旧，不在插件，核心也不会往下逐项检查。单独给一句结论，CI 上再标成
 # 注解，免得读的人以为插件写坏了。

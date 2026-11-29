@@ -419,10 +419,11 @@ func (s *server) health(w http.ResponseWriter) {
 		err = fmt.Errorf("not a directory")
 	}
 	if err == nil {
-		err = syscall.Access(s.root, 0x2) // W_OK
+		// 挂载点的属主是核心的 root（0755）：这里只确认挂上了、读得进；能写的是每个插件的子目录，不在这里查。
+		err = syscall.Access(s.root, 0x4|0x1) // R_OK|X_OK
 	}
 	if err != nil {
-		fail(w, http.StatusServiceUnavailable, "data root "+s.root+" is not a writable directory: "+err.Error())
+		fail(w, http.StatusServiceUnavailable, "data root "+s.root+" is not a readable directory: "+err.Error())
 		return
 	}
 	w.WriteHeader(http.StatusOK)

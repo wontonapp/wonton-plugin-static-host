@@ -4,6 +4,9 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
+# check.sh 自己会跑这个脚本：嵌套时跳过调用 check.sh 的用例，免得一直套下去。
+nested="${DEV_TEST_NESTED:-}"
+export FAKE_MANIFEST='{"x-wonton":{"kind":"app"}}'
 trap 'rm -rf "$work"' EXIT
 bin="$work/bin"
 state="$work/state"
@@ -24,7 +27,13 @@ case "${1:-}" in
     shift
     while [[ "${1:-}" == -p || "${1:-}" == -f ]]; do shift 2; done
     case "${1:-}" in
-      config) printf 'core\nhydra\nhydra-migrate\ntusd\ntuwunel\n' ;;
+      config)
+        if [[ "${*: -1}" == json ]]; then
+          printf '%s\n' "${FAKE_MANIFEST:?}"
+        else
+          printf 'core\nhydra\nhydra-migrate\ntusd\ntuwunel\n'
+        fi
+        ;;
       logs) printf 'core-logs:%s\n' "${@: -1}" ;;
     esac
     ;;
@@ -33,11 +42,29 @@ case "${1:-}" in
   network) [[ -n "${FAKE_GATEWAY:-}" ]] && printf '%s\n' "$FAKE_GATEWAY" ;;
   logs) printf 'plugin-logs:%s\n' "$*" ;;
   inspect) printf '%s\n' "${FAKE_RUNNING:-true}" ;;
+  pull) [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
+    case "${FAKE_PULL:-denied}" in
+      ok) exit 0 ;;
+      network) printf 'Error response from daemon: Get "https://ghcr.io/v2/x": dial tcp 1.2.3.4:443: i/o timeout\n' >&2; exit 1 ;;
+      *) printf 'Error response from daemon: error from registry: denied\n' >&2; exit 1 ;;
+    esac ;;
+  build) [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
+    [[ "${FAKE_BUILD_FAIL:-}" != 1 ]] || { printf 'build: no space left on device\n' >&2; exit 1; }
+    exit 0 ;;
   run)
     # in_core：plugin check 回清单行，plugin pack 回假的包字节。
+    [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
     case "$*" in
-      *"plugin check"*) printf '插件 com.example.app 1.2.3\n' ;;
+      *"plugin check"*)
+        case "${FAKE_CHECK_FAIL:-}" in
+          '') printf '插件 com.example.app 1.2.3\n' ;;
+          pin) printf "插件 com.example.app 1.2.4\n不合格：\n  - service web image ghcr.io/acme/web:1 isn't pinned by digest (write name:tag@sha256:…)\n"; exit 1 ;;
+          third) printf "插件 com.example.app 1.2.4\n不合格：\n  - service other image ghcr.io/other/web:1 isn't pinned by digest (write name:tag@sha256:…)\n"; exit 1 ;;
+          *) exit 1 ;;
+        esac
+        ;;
       *"plugin pack"*) printf 'fake-package\n' ;;
+      *" plugin") printf '用法：wonton-core plugin check <插件包目录>\n' ;;
       *) exit 1 ;;
     esac
     ;;
@@ -129,6 +156,18 @@ PY
     done
     cat "${FAKE_RESULT_FILE:?}"
     ;;
+  */_wonton/api/plugins/preview)
+    [[ -n "${FAKE_HIT_FILE:-}" ]] && printf 'POST %s\n' "$url" >>"$FAKE_HIT_FILE"
+    if [[ -n "${FAKE_PREVIEW_FAIL:-}" ]]; then
+      printf '%s\n' "$FAKE_PREVIEW_FAIL"
+      exit 22
+    fi
+    cat "${FAKE_PREVIEW_FILE:?}"
+    ;;
+  */_wonton/api/plugins?grant=*)
+    [[ -n "${FAKE_HIT_FILE:-}" ]] && printf 'POST %s\n' "$url" >>"$FAKE_HIT_FILE"
+    cat "${FAKE_INSTALL_FILE:?}"
+    ;;
   */settings)
     cat "${FAKE_STORED_FILE:?}"
     ;;
@@ -169,6 +208,14 @@ has() {
   failed=$((failed + 1))
 }
 
+# hasnt <文本> <不应包含> <说明>
+hasnt() {
+  if [[ "$1" != *"$2"* ]]; then return 0; fi
+  echo "FAIL $3：输出里不该有 $2" >&2
+  printf '%s\n' "$1" >&2
+  failed=$((failed + 1))
+}
+
 settings='{"url":"http://host.docker.internal:7899","source":"settings","provider":null,"plugin_path":null,"core_path":null,"host_cidrs":[],"direct_cidrs":[],"notices":[],"restarts":[]}'
 bad_settings='{"url":"http://host.docker.internal:1","source":"settings","provider":null,"plugin_path":null,"core_path":null,"host_cidrs":[],"direct_cidrs":[],"notices":[],"restarts":[]}'
 # upgrade 假接口的默认回答：预览带一项权限（断言 grant 带进了升级请求），结果按核心的 UpgradeResult。
@@ -177,6 +224,10 @@ printf '%s\n' '{"title":"示例","id":"com.example.app","version":"1.2.4","permi
 printf '%s\n' '{"plugin":{"id":"com.example.app","title":"示例","version":"1.2.4","web_url":"http://app.example.localhost:18480"},"added_tools":{"type":"none"}}' >"$work/result.json"
 printf '%s\n' '{"title":"示例","id":"com.example.app","version":"1.2.4","permissions":[],"notices":[],"blocked":"这台主机缺 GPU"}' >"$work/blocked.json"
 export FAKE_PREVIEW_FILE="$work/preview.json" FAKE_RESULT_FILE="$work/result.json"
+# install 的假接口：预览和装好的结果各一份，安装请求回结果。
+printf '%s\n' '{"title":"示例","id":"com.example.app","version":"1.2.4","permissions":[],"notices":[],"blocked":null}' >"$work/install-preview.json"
+printf '%s\n' '{"id":"com.example.app","title":"示例","version":"1.2.4","web_url":"http://app.example.localhost:18480"}' >"$work/install-result.json"
+export FAKE_INSTALL_FILE="$work/install-result.json"
 not_installed='{"error":{"kind":"not_installed","message":"插件 com.example.app 没有安装"}}'
 
 run 0 -- logs || true
@@ -242,6 +293,51 @@ has "$err" "取不到等回答的卡片" "取不到卡片要报错"
 # 没有等回答的卡片：说明，不算失败。
 run 0 'FAKE_CARDS={"confirmations":[]}' -- approve || true
 has "$out" "没有等回答的卡片" "没有卡片时说明"
+
+## 自建镜像（images/<名字>/）：先试拉发布过的，拉到了用发布的；拉不到才本地构建成清单里的名字和标签。只在这两类
+## 插件上做：kind: system，或仓库里有 images/。
+mkdir -p "$repo/images/web"
+printf 'FROM scratch\n' >"$repo/images/web/Dockerfile"
+printf 'services:\n  web:\n    image: ghcr.io/acme/web:0.1.0\nx-wonton:\n  id: com.example.app\n  version: 1.2.4\n  kind: system\n' >"$repo/docker-compose.yml"
+: >"$work/img-hit"
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=ok" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$(cat "$work/img-hit")" "pull -q ghcr.io/acme/web:0.1.0" "先试拉发布过的镜像"
+hasnt "$(cat "$work/img-hit")" "build -q -t" "拉到了就用发布的，不构建"
+: >"$work/img-hit"
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "还没发布（Error response from daemon: error from registry: denied）" "回落时带出拉取的原因"
+has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0" "拉不到就本地构建成清单里的名字和标签"
+has "$(cat "$work/img-hit")" "--builder default $repo/images/web" "构建钉 default builder"
+[[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 1 ]] ||
+  { echo "FAIL denied 只拉一次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
+# 网络类失败再拉一次，仍不行就构建，并写明可能与发布的不一致。
+: >"$work/img-hit"
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=network" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0" "网络问题也本地构建"
+has "$(cat "$work/img-hit")" "--builder default $repo/images/web" "网络问题也钉 default builder"
+[[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 2 ]] ||
+  { echo "FAIL 网络失败要拉两次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
+has "$err" "网络问题，可能与发布的不一致" "网络失败要写明原因不同"
+# 构建失败要停，带出构建的错误。
+run 1 "FAKE_BUILD_FAIL=1" "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "build: no space left on device" "构建失败要带出 docker 的错误"
+has "$err" "构建 ghcr.io/acme/web:0.1.0 失败（images/web）" "构建失败要停"
+# 清单按摘要固定时：拉到了不提示；拉不到构建后提醒起容器时还会拉。
+digest="sha256:$(printf 'a%.0s' $(seq 1 64))"
+printf 'services:\n  web:\n    image: ghcr.io/acme/web:0.1.0@%s\nx-wonton:\n  id: com.example.app\n  version: 1.2.4\n  kind: system\n' "$digest" >"$repo/docker-compose.yml"
+run 0 "FAKE_PULL=ok" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+hasnt "$err" "按摘要固定" "拉到了不提示摘要"
+run 0 "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "compose 里按摘要固定：起容器时还会去拉 ghcr.io/acme/web:0.1.0@$digest" "回落时提醒摘要还会被拉"
+has "$err" "改了 images/ 要升 version" "提醒要升 version"
+# 旧 bash 的空数组会多展开出一个空参数：当作没给。
+run 0 "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes "" || true
+has "$out" "装好了：示例" "多余的空参数跳过"
+# 没有自建镜像的插件不拉也不构建（app 清单、没有 images/）。
+rm -rf "$repo/images"; : >"$repo/docker-compose.yml"
+: >"$work/img-hit"
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+hasnt "$(cat "$work/img-hit")" "pull -q" "没有自建镜像时不拉镜像"
 
 # upgrade：打包→POST upgrade/preview→（--yes）→POST upgrade?grant=，grant 取自预览的权限。
 : >"$work/hit"
@@ -345,6 +441,43 @@ out="$(extra_out 'echo 只看返回值; return 3')"
 has "$out" "FAIL 附加检查：extra_check 失败（退出 3）" "钩子返回非 0 时失败"
 out="$(extra_out 'echo 只看返回值')"
 has "$out" "PASS 附加检查：extra_check 通过" "没记子项时只看返回值"
+
+# check_run <期望退出码> <变量…> -- <check.sh 参数…>：输出留在 $out、$err。
+check_run() {
+  local want="$1" status=0
+  shift
+  local -a env=()
+  while [[ "$1" != -- ]]; do env+=("$1"); shift; done
+  shift
+  # shellcheck disable=SC2031 # state 只在脚本开头赋值一次，没有子 shell 改它（误报）
+  (cd "$repo" && env -u WONTON_PLUGIN "${env[@]}" PATH="$bin:$PATH" HOME="$work" WONTON_DEV_STATE="$state" DEV_TEST_NESTED=1 \
+    bash "$repo/scripts/check.sh" "$@" >"$work/out" 2>"$work/err") || status=$?
+  out="$(cat "$work/out")"
+  err="$(cat "$work/err")"
+  if [[ $status == "$want" ]]; then return 0; fi
+  echo "FAIL 退出码 $status，应该是 $want：check.sh $*" >&2
+  printf 'stdout:\n%s\nstderr:\n%s\n' "$out" "$err" >&2
+  failed=$((failed + 1))
+}
+
+if [[ -z "$nested" ]]; then
+  ## check.sh：kind: system 自动带 --official（核心不带时对 system 直接判不合格）；官方要求里的摘要只有发布流程
+  ## 写得回，只把本仓库 images/<名字>/ 构建的镜像的“没按摘要固定”算提醒，上游镜像照常要摘要。
+  mkdir -p "$repo/images/web"
+  printf 'FROM scratch\n' >"$repo/images/web/Dockerfile"
+  printf 'services:\n  web:\n    image: ghcr.io/acme/web:1\nx-wonton:\n  kind: system\n' >"$repo/docker-compose.yml"
+  system_manifest='{"x-wonton":{"kind":"system"}}'
+  : >"$work/check-hit"
+  check_run 0 "FAKE_MANIFEST=$system_manifest" "FAKE_CHECK_FAIL=pin" "FAKE_HIT_FILE=$work/check-hit" -- || true
+  has "$err" "提醒：service web image ghcr.io/acme/web:1 isn't pinned by digest" "本仓库构建的镜像没固定摘要只提醒"
+  hasnt "$out" "不合格：" "只剩这类提醒时不算不合格"
+  has "$(cat "$work/check-hit")" "plugin check /plugin --official" "系统插件带 --official 检查"
+  check_run 1 "FAKE_MANIFEST=$system_manifest" "FAKE_CHECK_FAIL=third" -- || true
+  has "$out" "不合格：" "上游镜像没固定摘要还是不合格"
+  check_run 1 "FAKE_CHECK_FAIL=pin" -- || true
+  has "$out" "不合格：" "app 插件不带 --official，摘要问题照旧算不合格"
+  : >"$repo/docker-compose.yml"
+fi
 
 if ((failed > 0)); then
   echo "$failed 处失败" >&2
