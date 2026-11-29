@@ -139,8 +139,9 @@ plugin_kind() { # [插件包目录]，不给时看工作区
   python3 -c 'import json, sys; print((json.load(sys.stdin).get("x-wonton") or {}).get("kind", "app"))' <<<"$facts" 2>/dev/null || echo app
 }
 
-# 本仓库 images/<名字>/ 构建、清单里引用的镜像，按清单里的写法给出 <仓库>:<标签>（摘要去掉）：发布流程推的就是它们。
-# 发布过的带摘要，PR 上还没有；开发栈先试拉，拉不到就按这里的名字本地构建。
+# 本仓库 images/<名字>/ 构建、清单里引用的镜像，按清单里的写法给出 <仓库>:<标签>，按摘要固定的再带上 @sha256:…。
+# <名字> 必须等于镜像仓库的最后一段（images/web/ ↔ ghcr.io/<你>/web），只按这一段认；和上游重名会被当成自建镜像。
+# 发布流程推的就是这些；发布过的带摘要，PR 上还没有。开发栈先试拉，拉不到就按标签本地构建。
 built_image_refs() { # [插件包目录]，不给时看工作区
   local dir="${1:-$plugin}" name_dir
   local -a names=()
@@ -161,12 +162,13 @@ for line in open(path, encoding="utf-8"):
     if not words:
         continue
     ref = (words[1] if words[0].startswith("&") and len(words) > 1 else words[0]).strip("\"'")
+    digest = "@" + ref.split("@", 1)[1] if "@" in ref else ""
     ref = ref.split("@", 1)[0]
     # 标签是最后一个斜杠之后的冒号；端口（host:5000/repo）的冒号在斜杠之前，不算。
     colon = ref.rfind(":")
     repo, tag = (ref[:colon], ref[colon + 1:]) if colon > ref.rfind("/") else (ref, "latest")
     if any(repo.endswith("/" + name) for name in names):
-        refs.add(f"{repo}:{tag}")
+        refs.add(f"{repo}:{tag}{digest}")
 print("\n".join(sorted(refs)))
 PY
 }

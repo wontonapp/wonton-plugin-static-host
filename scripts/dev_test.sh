@@ -43,8 +43,14 @@ case "${1:-}" in
   logs) printf 'plugin-logs:%s\n' "$*" ;;
   inspect) printf '%s\n' "${FAKE_RUNNING:-true}" ;;
   pull) [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
-    [[ "${FAKE_PULL:-fail}" == ok ]] || exit 1 ;;
-  build) [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"; exit 0 ;;
+    case "${FAKE_PULL:-denied}" in
+      ok) exit 0 ;;
+      network) printf 'Error response from daemon: Get "https://ghcr.io/v2/x": dial tcp 1.2.3.4:443: i/o timeout\n' >&2; exit 1 ;;
+      *) printf 'Error response from daemon: error from registry: denied\n' >&2; exit 1 ;;
+    esac ;;
+  build) [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
+    [[ "${FAKE_BUILD_FAIL:-}" != 1 ]] || { printf 'build: no space left on device\n' >&2; exit 1; }
+    exit 0 ;;
   run)
     # in_core：plugin check 回清单行，plugin pack 回假的包字节。
     [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
@@ -298,8 +304,30 @@ run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=ok" "FAKE_PREVIEW_FILE=$work/prev
 has "$(cat "$work/img-hit")" "pull -q ghcr.io/acme/web:0.1.0" "先试拉发布过的镜像"
 hasnt "$(cat "$work/img-hit")" "build -q -t" "拉到了就用发布的，不构建"
 : >"$work/img-hit"
-run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=fail" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "还没发布（Error response from daemon: error from registry: denied）" "回落时带出拉取的原因"
 has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0 $repo/images/web" "拉不到就本地构建成清单里的名字和标签"
+[[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 1 ]] ||
+  { echo "FAIL denied 只拉一次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
+# 网络类失败再拉一次，仍不行就构建，并写明可能与发布的不一致。
+: >"$work/img-hit"
+run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=network" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0 $repo/images/web" "网络问题也本地构建"
+[[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 2 ]] ||
+  { echo "FAIL 网络失败要拉两次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
+has "$err" "网络问题，可能与发布的不一致" "网络失败要写明原因不同"
+# 构建失败要停，带出构建的错误。
+run 1 "FAKE_BUILD_FAIL=1" "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "build: no space left on device" "构建失败要带出 docker 的错误"
+has "$err" "构建 ghcr.io/acme/web:0.1.0 失败（images/web）" "构建失败要停"
+# 清单按摘要固定时：拉到了不提示；拉不到构建后提醒起容器时还会拉。
+digest="sha256:$(printf 'a%.0s' $(seq 1 64))"
+printf 'services:\n  web:\n    image: ghcr.io/acme/web:0.1.0@%s\nx-wonton:\n  id: com.example.app\n  version: 1.2.4\n  kind: system\n' "$digest" >"$repo/docker-compose.yml"
+run 0 "FAKE_PULL=ok" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+hasnt "$err" "按摘要固定" "拉到了不提示摘要"
+run 0 "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
+has "$err" "compose 里按摘要固定：起容器时还会去拉 ghcr.io/acme/web:0.1.0@$digest" "回落时提醒摘要还会被拉"
+has "$err" "改了 images/ 要升 version" "提醒要升 version"
 # 旧 bash 的空数组会多展开出一个空参数：当作没给。
 run 0 "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes "" || true
 has "$out" "装好了：示例" "多余的空参数跳过"

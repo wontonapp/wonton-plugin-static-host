@@ -173,27 +173,43 @@ check_core_image() {
     die "核心镜像 $1 太旧，不支持开发环境（没有 wonton-core plugin pack 和 WONTON_INSTANCE）：换新版本"
 }
 
-# 本仓库 images/<名字>/ 构建的镜像：发布过就直接用发布的（发布过的优先），没发布就按清单里的名字和标签本地构建，
+# 本仓库 images/<名字>/ 构建的镜像：发布过就直接用发布的（发布过的优先），没发布就按清单里的标签本地构建，
 # CI 和首版发布前的 PR 不用等发布。只在 kind: system 或仓库里有 images/ 的插件上做。
 build_local_images() { # <插件包目录>
-  local dir="$1" ref name err
+  local dir="$1" ref repo name err reason
   [[ "$(plugin_kind "$dir")" == system || -n "$(built_image_refs "$dir")" ]] || return 0
   while read -r ref; do
     [[ -n "$ref" ]] || continue
-    if docker pull -q "$ref" >/dev/null 2>&1; then
+    err="$(mktemp)"
+    reason=""
+    # 网络抖一下不算没发布：网络类失败再拉一次。denied、manifest unknown 是没发布，直接构建。
+    for _ in 1 2; do
+      docker pull -q "$ref" >/dev/null 2>"$err" && { reason=""; break; }
+      reason="$(tail -n 1 "$err")"
+      [[ "$reason" =~ (dial [a-z]+|i/o timeout|TLS|no such host|connection reset) ]] || break
+    done
+    if [[ -z "$reason" ]]; then
       info "用已发布的镜像 $ref"
+      rm -f "$err"
       continue
     fi
-    name="${ref%:*}"; name="${name##*/}"
-    info "镜像 $ref 还没发布，本地构建（冒烟用本地镜像）"
+    repo="${ref%%@*}"
+    name="${repo%:*}"; name="${name##*/}"
+    if [[ "$reason" =~ (dial [a-z]+|i/o timeout|TLS|no such host|connection reset) ]]; then
+      info "拉 $ref 没成功（网络问题，可能与发布的不一致）：$reason"
+    else
+      info "镜像 $ref 还没发布（$reason），本地构建"
+    fi
     # 基础镜像先用宿主拉一遍：BuildKit 自己要 token 时不一定走宿主的代理，拉过的它直接用本地的层。
     while read -r base; do
       [[ -z "$base" || "$base" == scratch ]] || docker pull -q "$base" >/dev/null 2>&1 || true
     done < <(grep -E '^[[:space:]]*FROM[[:space:]]' "$dir/images/$name/Dockerfile" |
       awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }')
-    err="$(mktemp)"
-    docker build -q -t "$ref" "$dir/images/$name" >/dev/null 2>"$err" ||
-      { cat "$err" >&2; rm -f "$err"; die "构建 $ref 失败（images/$name）"; }
+    docker build -q -t "$repo" "$dir/images/$name" >/dev/null 2>"$err" ||
+      { cat "$err" >&2; rm -f "$err"; die "构建 $repo 失败（images/$name）"; }
+    if [[ "$ref" == *@sha256:* ]]; then
+      info "compose 里按摘要固定：起容器时还会去拉 $ref，本地标签只在没固定摘要时救得了；改了 images/ 要升 version"
+    fi
     rm -f "$err"
   done < <(built_image_refs "$dir")
 }
@@ -398,6 +414,8 @@ install_plugin() {
     dir="$tmp/src"
   fi
   in_core "$dir" plugin pack /plugin >"$tmp/package.tar" || die "打包失败，原因见上面"
+  # 构建放在预览前：预览里的权限和设备要用到镜像里的东西，先备好镜像再问；预览被拒时构建的镜像留着，
+  # 下次安装还在（同名同标签），不算白做。
   build_local_images "$dir"
   preview="$(api POST /_wonton/api/plugins/preview -H 'Content-Type: application/x-tar' --data-binary @"$tmp/package.tar")" ||
     die "预览失败：$(error_text "$preview")"
