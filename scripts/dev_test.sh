@@ -306,13 +306,15 @@ hasnt "$(cat "$work/img-hit")" "build -q -t" "拉到了就用发布的，不构�
 : >"$work/img-hit"
 run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=denied" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
 has "$err" "还没发布（Error response from daemon: error from registry: denied）" "回落时带出拉取的原因"
-has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0 $repo/images/web" "拉不到就本地构建成清单里的名字和标签"
+has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0" "拉不到就本地构建成清单里的名字和标签"
+has "$(cat "$work/img-hit")" "--builder default $repo/images/web" "构建钉 default builder"
 [[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 1 ]] ||
   { echo "FAIL denied 只拉一次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
 # 网络类失败再拉一次，仍不行就构建，并写明可能与发布的不一致。
 : >"$work/img-hit"
 run 0 "FAKE_HIT_FILE=$work/img-hit" "FAKE_PULL=network" "FAKE_PREVIEW_FILE=$work/preview.json" -- install --yes || true
-has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0 $repo/images/web" "网络问题也本地构建"
+has "$(cat "$work/img-hit")" "build -q -t ghcr.io/acme/web:0.1.0" "网络问题也本地构建"
+has "$(cat "$work/img-hit")" "--builder default $repo/images/web" "网络问题也钉 default builder"
 [[ "$(grep -c "pull -q ghcr.io/acme/web:0.1.0" "$work/img-hit")" == 2 ]] ||
   { echo "FAIL 网络失败要拉两次：$(cat "$work/img-hit")" >&2; failed=$((failed + 1)); }
 has "$err" "网络问题，可能与发布的不一致" "网络失败要写明原因不同"

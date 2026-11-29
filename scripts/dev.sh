@@ -205,7 +205,8 @@ build_local_images() { # <插件包目录>
       [[ -z "$base" || "$base" == scratch ]] || docker pull -q "$base" >/dev/null 2>&1 || true
     done < <(grep -E '^[[:space:]]*FROM[[:space:]]' "$dir/images/$name/Dockerfile" |
       awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }')
-    docker build -q -t "$repo" "$dir/images/$name" >/dev/null 2>"$err" ||
+    # 钉 docker 自带的 builder：客户端选中了哪个 buildx builder 不影响这里，宿主没装它时也不至于失败。
+    docker build -q -t "$repo" --builder default "$dir/images/$name" >/dev/null 2>"$err" ||
       { cat "$err" >&2; rm -f "$err"; die "构建 $repo 失败（images/$name）"; }
     if [[ "$ref" == *@sha256:* ]]; then
       info "compose 里按摘要固定：起容器时还会去拉 $ref，本地标签只在没固定摘要时救得了；改了 images/ 要升 version"
