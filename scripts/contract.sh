@@ -18,6 +18,11 @@ static_ctr="sh-test-static-$$"
 storage_ctr="sh-test-storage-$$"
 work="$(mktemp -d "${TMPDIR:-/tmp}/sh-test-contract.XXXXXX")"
 built=""
+# 宿主给 Docker 客户端配了代理时，容器里会带上 HTTP_PROXY，回环的健康检查走代理就 502：和 dev.sh、smoke.sh
+# 一样把凭据和 context 留下、只剥掉代理，DOCKER_CONFIG 指过去。
+# shellcheck source=scripts/lib.sh
+. "$root/scripts/lib.sh"
+strip_docker_proxies "$work/docker-config"
 cleanup() {
   docker rm -f "$static_ctr" "$storage_ctr" >/dev/null 2>&1 || true
   [[ -z "$built" ]] || docker rmi "$built" >/dev/null 2>&1 || true
@@ -27,7 +32,12 @@ trap cleanup EXIT
 
 if [[ -z "$storage_image" ]]; then
   storage_image=sh-test-storage
-  docker build -q -t "$storage_image" "$root/images/wonton-web-storage" >/dev/null
+  # 基础镜像先用宿主拉一遍：BuildKit 自己要 token 时可能走不通（IPv6、代理），拉过的它直接用本地的层。
+  while read -r base; do
+    [[ -z "$base" || "$base" == scratch ]] || docker pull -q "$base" >/dev/null 2>&1 || true
+  done < <(grep -E '^[[:space:]]*FROM[[:space:]]' "$root/images/wonton-web-storage/Dockerfile" |
+    awk '{ for (i = 2; i <= NF; i++) if ($i !~ /^--/) { print $i; break } }')
+  docker build -q -t "$storage_image" --builder default "$root/images/wonton-web-storage" >/dev/null
   built="$storage_image"
 fi
 
