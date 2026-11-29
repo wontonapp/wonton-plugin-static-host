@@ -21,24 +21,9 @@ need_plugin
 # 套件自己的命令（logs、diag）的用例：用假 docker，不碰真的 Docker。
 "$root/scripts/dev_test.sh"
 
-# 清单引用、且由本仓库 images/<名字>/ 构建的镜像仓库（发布时才推得上、写得回摘要）。
+# 本仓库构建的镜像仓库（不带标签）：清单里的写法去掉 :标签。
 built_image_repos() {
-  local -a names=()
-  local dir
-  for dir in "$plugin"/images/*/; do
-    [[ -d "$dir" ]] && names+=("$(basename "$dir")")
-  done
-  ((${#names[@]})) || return 0
-  python3 - "$plugin/docker-compose.yml" "${names[@]}" <<'PY'
-import re, sys
-path, *names = sys.argv[1:]
-repos = set()
-for line in open(path, encoding="utf-8"):
-    match = re.match(r"^\s*image:\s*(?:&\S+\s+)?(\S+?)(?=[:@\s]|$)", line)
-    if match and any(match[1].endswith("/" + name) for name in names):
-        repos.add(match[1])
-print("\n".join(sorted(repos)))
-PY
+  built_image_refs "$plugin" | sed 's/:[^:/]*$//'
 }
 
 # 核心只在清单 spec 太新时报错，并顺带说出支持到哪一版；插件 spec 旧于核心时静默通过，模板照抄旧 spec 也不吭声。
@@ -70,7 +55,7 @@ PY
 }
 
 check_args=("$@")
-kind="$(plugin_kind)"
+kind="$(plugin_kind "$plugin")"
 built=""
 if [[ "$kind" == system ]]; then
   check_args+=(--official)

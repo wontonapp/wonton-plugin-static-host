@@ -133,10 +133,42 @@ tag_glob() {
 }
 
 # 插件包的 kind：清单的 x-wonton.kind，没写就是 app。系统插件是官方系统组件，检查时按官方索引的要求来。
-plugin_kind() {
+plugin_kind() { # [插件包目录]，不给时看工作区
   local facts
-  facts="$(docker compose -f "$plugin/docker-compose.yml" config --no-interpolate --format json 2>/dev/null)" || return 0
+  facts="$(docker compose -f "${1:-$plugin}/docker-compose.yml" config --no-interpolate --format json 2>/dev/null)" || return 0
   python3 -c 'import json, sys; print((json.load(sys.stdin).get("x-wonton") or {}).get("kind", "app"))' <<<"$facts" 2>/dev/null || echo app
+}
+
+# 本仓库 images/<名字>/ 构建、清单里引用的镜像，按清单里的写法给出 <仓库>:<标签>（摘要去掉）：发布流程推的就是它们。
+# 发布过的带摘要，PR 上还没有；开发栈先试拉，拉不到就按这里的名字本地构建。
+built_image_refs() { # [插件包目录]，不给时看工作区
+  local dir="${1:-$plugin}" name_dir
+  local -a names=()
+  for name_dir in "$dir"/images/*/; do
+    [[ -f "$name_dir/Dockerfile" ]] && names+=("$(basename "$name_dir")")
+  done
+  ((${#names[@]})) || return 0
+  python3 - "$dir/docker-compose.yml" "${names[@]}" <<'PY'
+import re, sys
+
+path, *names = sys.argv[1:]
+refs = set()
+for line in open(path, encoding="utf-8"):
+    match = re.match(r"^\s*image:\s*(.*)$", line)
+    if not match:
+        continue
+    words = match[1].split("#", 1)[0].split()
+    if not words:
+        continue
+    ref = (words[1] if words[0].startswith("&") and len(words) > 1 else words[0]).strip("\"'")
+    ref = ref.split("@", 1)[0]
+    # 标签是最后一个斜杠之后的冒号；端口（host:5000/repo）的冒号在斜杠之前，不算。
+    colon = ref.rfind(":")
+    repo, tag = (ref[:colon], ref[colon + 1:]) if colon > ref.rfind("/") else (ref, "latest")
+    if any(repo.endswith("/" + name) for name in names):
+        refs.add(f"{repo}:{tag}")
+print("\n".join(sorted(refs)))
+PY
 }
 
 # `plugin check` 输出里的「插件 <ID> <版本>」行去掉前缀。核心 4cdfe16 前后会先打一行 tracing
