@@ -227,6 +227,16 @@ func TestMethodsAndHeader(t *testing.T) {
 	expect(t, f.do(http.MethodGet, "/healthz", "", nil), http.StatusOK)
 }
 
+func TestHealthAcceptsReadOnlyRoot(t *testing.T) {
+	// 生产上挂载点是核心建的 root:root 0755，不是提供方的；能写的是每个插件的子目录。
+	f := newFixture(t)
+	if err := os.Chmod(f.root, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(f.root, 0o755) })
+	expect(t, f.do(http.MethodGet, "/healthz", "", nil), http.StatusOK)
+}
+
 func TestIsolationAndTraversal(t *testing.T) {
 	f := newFixture(t)
 	if err := os.WriteFile(filepath.Join(f.root, pluginB, "secret.json"), []byte("b"), 0o644); err != nil {

@@ -20,10 +20,10 @@ services:
   # 核心把 <核心数据目录>/hosted/web_storage/ 读写挂到 provides.web_storage.mount。
   storage:
     image: ghcr.io/wontonapp/wonton-web-storage:0.1.0
-    # 写进挂载目录的文件属主是 PUID:PGID，和核心建的插件子目录一致。
+    # 写进插件子目录的文件属主是 PUID:PGID，和核心建的插件子目录一致；挂载点本身是核心的 root（0755）。
     user: "${PUID}:${PGID}"
     healthcheck:
-      # /healthz 查挂载点是可写的目录，不只是进程活着。
+      # /healthz 查挂载点在、读得进，不只是进程活着。
       test: ["CMD", "/usr/local/bin/wonton-web-storage", "-healthcheck"]
       interval: 30s
       timeout: 5s
