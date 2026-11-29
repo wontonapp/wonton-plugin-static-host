@@ -4,6 +4,9 @@
 set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work="$(mktemp -d)"
+# check.sh 自己会跑这个脚本：嵌套时跳过调用 check.sh 的用例，免得一直套下去。
+nested="${DEV_TEST_NESTED:-}"
+export FAKE_MANIFEST='{"x-wonton":{"kind":"app"}}'
 trap 'rm -rf "$work"' EXIT
 bin="$work/bin"
 state="$work/state"
@@ -24,7 +27,13 @@ case "${1:-}" in
     shift
     while [[ "${1:-}" == -p || "${1:-}" == -f ]]; do shift 2; done
     case "${1:-}" in
-      config) printf 'core\nhydra\nhydra-migrate\ntusd\ntuwunel\n' ;;
+      config)
+        if [[ "${*: -1}" == json ]]; then
+          printf '%s\n' "${FAKE_MANIFEST:?}"
+        else
+          printf 'core\nhydra\nhydra-migrate\ntusd\ntuwunel\n'
+        fi
+        ;;
       logs) printf 'core-logs:%s\n' "${@: -1}" ;;
     esac
     ;;
@@ -35,9 +44,18 @@ case "${1:-}" in
   inspect) printf '%s\n' "${FAKE_RUNNING:-true}" ;;
   run)
     # in_core：plugin check 回清单行，plugin pack 回假的包字节。
+    [[ -n "${FAKE_HIT_FILE:-}" ]] && printf '%s\n' "$*" >>"$FAKE_HIT_FILE"
     case "$*" in
-      *"plugin check"*) printf '插件 com.example.app 1.2.3\n' ;;
+      *"plugin check"*)
+        case "${FAKE_CHECK_FAIL:-}" in
+          '') printf '插件 com.example.app 1.2.3\n' ;;
+          pin) printf "插件 com.example.app 1.2.4\n不合格：\n  - service web image ghcr.io/acme/web:1 isn't pinned by digest (write name:tag@sha256:…)\n"; exit 1 ;;
+          third) printf "插件 com.example.app 1.2.4\n不合格：\n  - service other image ghcr.io/other/web:1 isn't pinned by digest (write name:tag@sha256:…)\n"; exit 1 ;;
+          *) exit 1 ;;
+        esac
+        ;;
       *"plugin pack"*) printf 'fake-package\n' ;;
+      *" plugin") printf '用法：wonton-core plugin check <插件包目录>\n' ;;
       *) exit 1 ;;
     esac
     ;;
@@ -165,6 +183,14 @@ run() {
 has() {
   if [[ "$1" == *"$2"* ]]; then return 0; fi
   echo "FAIL $3：输出里没有 $2" >&2
+  printf '%s\n' "$1" >&2
+  failed=$((failed + 1))
+}
+
+# hasnt <文本> <不应包含> <说明>
+hasnt() {
+  if [[ "$1" != *"$2"* ]]; then return 0; fi
+  echo "FAIL $3：输出里不该有 $2" >&2
   printf '%s\n' "$1" >&2
   failed=$((failed + 1))
 }
@@ -345,6 +371,43 @@ out="$(extra_out 'echo 只看返回值; return 3')"
 has "$out" "FAIL 附加检查：extra_check 失败（退出 3）" "钩子返回非 0 时失败"
 out="$(extra_out 'echo 只看返回值')"
 has "$out" "PASS 附加检查：extra_check 通过" "没记子项时只看返回值"
+
+# check_run <期望退出码> <变量…> -- <check.sh 参数…>：输出留在 $out、$err。
+check_run() {
+  local want="$1" status=0
+  shift
+  local -a env=()
+  while [[ "$1" != -- ]]; do env+=("$1"); shift; done
+  shift
+  # shellcheck disable=SC2031 # state 只在脚本开头赋值一次，没有子 shell 改它（误报）
+  (cd "$repo" && env -u WONTON_PLUGIN "${env[@]}" PATH="$bin:$PATH" HOME="$work" WONTON_DEV_STATE="$state" DEV_TEST_NESTED=1 \
+    bash "$repo/scripts/check.sh" "$@" >"$work/out" 2>"$work/err") || status=$?
+  out="$(cat "$work/out")"
+  err="$(cat "$work/err")"
+  if [[ $status == "$want" ]]; then return 0; fi
+  echo "FAIL 退出码 $status，应该是 $want：check.sh $*" >&2
+  printf 'stdout:\n%s\nstderr:\n%s\n' "$out" "$err" >&2
+  failed=$((failed + 1))
+}
+
+if [[ -z "$nested" ]]; then
+  ## check.sh：kind: system 自动带 --official（核心不带时对 system 直接判不合格）；官方要求里的摘要只有发布流程
+  ## 写得回，只把本仓库 images/<名字>/ 构建的镜像的“没按摘要固定”算提醒，上游镜像照常要摘要。
+  mkdir -p "$repo/images/web"
+  printf 'FROM scratch\n' >"$repo/images/web/Dockerfile"
+  printf 'services:\n  web:\n    image: ghcr.io/acme/web:1\nx-wonton:\n  kind: system\n' >"$repo/docker-compose.yml"
+  system_manifest='{"x-wonton":{"kind":"system"}}'
+  : >"$work/check-hit"
+  check_run 0 "FAKE_MANIFEST=$system_manifest" "FAKE_CHECK_FAIL=pin" "FAKE_HIT_FILE=$work/check-hit" -- || true
+  has "$err" "提醒：service web image ghcr.io/acme/web:1 isn't pinned by digest" "本仓库构建的镜像没固定摘要只提醒"
+  hasnt "$out" "不合格：" "只剩这类提醒时不算不合格"
+  has "$(cat "$work/check-hit")" "plugin check /plugin --official" "系统插件带 --official 检查"
+  check_run 1 "FAKE_MANIFEST=$system_manifest" "FAKE_CHECK_FAIL=third" -- || true
+  has "$out" "不合格：" "上游镜像没固定摘要还是不合格"
+  check_run 1 "FAKE_CHECK_FAIL=pin" -- || true
+  has "$out" "不合格：" "app 插件不带 --official，摘要问题照旧算不合格"
+  : >"$repo/docker-compose.yml"
+fi
 
 if ((failed > 0)); then
   echo "$failed 处失败" >&2

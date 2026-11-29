@@ -132,6 +132,13 @@ tag_glob() {
   if [[ "$plugin_rel" == . ]]; then echo 'v*'; else echo "${plugin_rel##*/}/v*"; fi
 }
 
+# 插件包的 kind：清单的 x-wonton.kind，没写就是 app。系统插件是官方系统组件，检查时按官方索引的要求来。
+plugin_kind() {
+  local facts
+  facts="$(docker compose -f "$plugin/docker-compose.yml" config --no-interpolate --format json 2>/dev/null)" || return 0
+  python3 -c 'import json, sys; print((json.load(sys.stdin).get("x-wonton") or {}).get("kind", "app"))' <<<"$facts" 2>/dev/null || echo app
+}
+
 # `plugin check` 输出里的「插件 <ID> <版本>」行去掉前缀。核心 4cdfe16 前后会先打一行 tracing
 # （图片助手启动），清单行不再固定是第一行：在全部输出里找。
 manifest_line() {
